@@ -350,6 +350,24 @@ def inspect(pdf, label):
     return dict(pages=n, ok=ok, nostamp=nostamp, cut=cut)
 
 # ======================= plan and run =======================
+def find_col(ws, hdr, test):
+    for c in range(1, ws.max_column + 1):
+        v = sval(ws, hdr, c)
+        if v and test(" ".join(v.split()).lower()):
+            return c
+    return None
+
+def is_qty(t):
+    return (t.startswith("q.ty") or t.startswith("quantity")) and not any(x in t for x in ("kg", "carton", "pallet"))
+def is_amount(t): return t.startswith("amount")
+def is_net(t):    return t.startswith("net weight")
+def is_gross(t):  return t.startswith("gross weight")
+
+TOTALS = {
+    "INV": [("Total q'ty (pcs)", is_qty, "{:,.0f}"), ("Total amount (USD)", is_amount, "{:,.2f}")],
+    "PKL": [("Total net weight (kg)", is_net, "{:,.2f}"), ("Total gross weight (kg)", is_gross, "{:,.2f}")],
+}
+
 def make_plan(path, filename):
     wb0 = openpyxl.load_workbook(path, data_only=True)
     base = doc_name(filename, wb0.sheetnames)
@@ -365,17 +383,31 @@ def make_plan(path, filename):
     if len(set(counts.values())) > 1:
         warnings_.append(f"Sheets have different numbers of containers: {counts}")
     for name, info in infos.items():
+        ws = wb0[name]
+        defs = TOTALS.get(name[:3].upper(), [])
+        cols = [find_col(ws, info["hdr"], d[1]) for d in defs]
         for k, s in enumerate(info["sections"]):
-            a, b = s["start"] + 1, s["end"] - 1
-            warn = ""
+            row = {"Sheet": name,
+                   "Output file": f"{name[:3]} {base}{SEP}{chr(65 + k)}",
+                   "Container (cont/seal)": s["cont"]}
+            warn = []
             if s["sec_cont"] and s["sec_cont"] != s["cont"]:
-                warn = f"section row says {s['sec_cont']}"
-            rows.append({"Sheet": name,
-                         "Output file": f"{name[:3]} {base}{SEP}{chr(65 + k)}",
-                         "Container (cont/seal)": s["cont"],
-                         "Item rows": b - a + 1,
-                         "Last column": L(info["lastcol"]),
-                         "Warning": warn})
+                warn.append(f"section row says {s['sec_cont']}")
+            for (label, _, fmt), col in zip(defs, cols):
+                if col is None:
+                    row[label] = "column not found"
+                    continue
+                tot = 0.0
+                for r in range(s["start"] + 1, s["end"]):
+                    v = ws.cell(r, col).value
+                    if isinstance(v, (int, float)):
+                        tot += v
+                row[label] = fmt.format(tot)
+                sub = ws.cell(s["end"], col).value
+                if isinstance(sub, (int, float)) and abs(sub - tot) > 0.01:
+                    warn.append(f"{label}: items {fmt.format(tot)} but S.Total row {fmt.format(sub)}")
+            row["Warning"] = "; ".join(warn)
+            rows.append(row)
     return base, infos, skipped, rows, warnings_
 
 def run_all(path, base, infos, make_xlsx, make_pdf, progress):
@@ -465,14 +497,16 @@ if plan:
     base, infos, skipped, rows, warns = plan
     st.subheader("Dry run: files that will be created")
     st.write(f"Document name used in file names: `{base}`")
-    if rows:
-        st.dataframe(rows, use_container_width=True, hide_index=True)
+    for sheet in dict.fromkeys(r["Sheet"] for r in rows):
+        st.markdown(f"**{sheet}**")
+        part = [r for r in rows if r["Sheet"] == sheet]
+        st.dataframe(part, use_container_width=True, hide_index=True)
     for s in skipped:
         st.info(f"Skipped sheet: {s}")
     for w in warns:
         st.warning(w)
     if any(r["Warning"] for r in rows):
-        st.warning("A section row disagrees with the header. The header order is used. Please check the container numbers.")
+        st.warning("Please read the Warning column. The header order is used for cont/seal numbers.")
     if not rows:
         st.error("Nothing to create.")
     else:
