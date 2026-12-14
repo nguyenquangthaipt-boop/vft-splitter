@@ -1,4 +1,4 @@
-import io, os, re, shutil, subprocess, tempfile, warnings, zipfile
+import io, os, re, shutil, subprocess, tempfile, threading, warnings, zipfile
 from copy import copy
 import openpyxl
 import fitz                                   # PyMuPDF
@@ -372,11 +372,16 @@ def build(SRC, name, k, info, out, K=0, stamp=False):
     wb.save(out)
     return notes, len(pics)
 
+@st.cache_resource
+def pdf_lock():
+    return threading.Lock()                   # one shared lock: only one PDF conversion at a time
+
 def to_pdf(xlsx):
     exe = shutil.which("soffice") or shutil.which("libreoffice") or "soffice"
-    subprocess.run([exe, "-env:UserInstallation=file:///tmp/lo_profile", "--headless",
-                    "--convert-to", "pdf", "--outdir", os.path.dirname(os.path.abspath(xlsx)), xlsx],
-                   check=True, capture_output=True, timeout=300)
+    with pdf_lock():
+        subprocess.run([exe, "-env:UserInstallation=file:///tmp/lo_profile", "--headless",
+                        "--convert-to", "pdf", "--outdir", os.path.dirname(os.path.abspath(xlsx)), xlsx],
+                       check=True, capture_output=True, timeout=300)
     return os.path.splitext(xlsx)[0] + ".pdf"
 
 def inspect(pdf, label):
