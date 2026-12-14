@@ -1,0 +1,4 @@
+libreoffice-calc
+fonts-liberation
+fonts-crosextra-carlito
+fonts-noto-cjk
