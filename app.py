@@ -1,4 +1,5 @@
 import io, os, re, shutil, subprocess, tempfile, warnings, zipfile
+from copy import copy
 import openpyxl
 import fitz                                   # PyMuPDF
 import streamlit as st
@@ -8,6 +9,7 @@ from openpyxl.worksheet.properties import PageSetupProperties
 from openpyxl.worksheet.page import PageMargins
 from openpyxl.formatting.formatting import ConditionalFormattingList
 from openpyxl.styles import Border, PatternFill
+from openpyxl.styles.cell_style import StyleArray
 from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
 from openpyxl.drawing.xdr import XDRPositiveSize2D
 
@@ -31,7 +33,7 @@ STOT = re.compile(r"^\s*s\.?\s*total\b", re.I)
 GTOT = re.compile(r"^\s*total\b", re.I)
 CONT = re.compile(r"[A-Za-z]{4}\d{6,7}\s*/\s*\S+")
 
-# ======================= processing code (same logic as the Colab Cell 2) =======================
+# ======================= processing code =======================
 def sval(ws, r, c):
     v = ws.cell(r, c).value
     return v if isinstance(v, str) else None
@@ -54,10 +56,13 @@ def doc_name(filename, sheetnames):
     base = " ".join(tokens) or base
     return re.sub(r'[\\/:*?"<>|]', "_", base).strip()
 
+def find_label(ws, hdr):
+    return next(((r, c) for r in range(1, hdr) for c in range(1, ws.max_column + 1)
+                 if sval(ws, r, c) and re.match(r"^\s*CONT\s*/\s*SEAL", sval(ws, r, c), re.I)), None)
+
 def cont_slots(ws, hdr):
     maxc = ws.max_column
-    label = next(((r, c) for r in range(1, hdr) for c in range(1, maxc + 1)
-                  if sval(ws, r, c) and re.match(r"^\s*CONT\s*/\s*SEAL", sval(ws, r, c), re.I)), None)
+    label = find_label(ws, hdr)
     if not label:
         return []
     r0, c0 = label
@@ -80,6 +85,36 @@ def cont_slots(ws, hdr):
         slots.append(dict(r=r, ordc=None, textc=col, text=str(ws.cell(r, col).value).strip()))
         r += 1
     return slots
+
+def header_shift(ws, hdr, slots):
+    """How far the right-hand header block (COUNTRY OF ORIGIN ...) moves up, and which rows disappear."""
+    out = dict(shift=0, c0=1, nr=0, hdr_del=[])
+    label = find_label(ws, hdr)
+    if not slots or not label:
+        return out
+    c0 = label[1]
+    out["c0"] = c0
+    maxc = ws.max_column
+
+    def filled(r, c1, c2):
+        return any(str(ws.cell(r, c).value or "").strip() for c in range(c1, c2 + 1))
+
+    s0r, lastr = slots[0]["r"], slots[-1]["r"]
+    nr = next((r for r in range(lastr + 1, hdr) if filled(r, c0, maxc)), None)
+    if nr is None or nr - (s0r + 1) <= 0:
+        return out
+    shift = nr - (s0r + 1)
+    after = set()
+    for r in range(1, hdr):
+        if filled(r, 1, c0 - 1):
+            after.add(r)
+        if filled(r, c0, maxc):
+            after.add(r if r <= lastr else r - shift)
+    last_content = max(after)
+    dele = [r for r in range(last_content + 1, hdr)
+            if not filled(r, 1, c0 - 1) and (not filled(r, c0, maxc) or r >= nr)][:shift]
+    out.update(shift=shift, nr=nr, hdr_del=dele)
+    return out
 
 def analyze(ws, name):
     hdr = next((r for r in range(1, ws.max_row + 1)
@@ -123,11 +158,14 @@ def analyze(ws, name):
         s["sec_cont"] = s["cont"]
         if k < len(slots):
             s["cont"] = slots[k]["text"]
-    return dict(hdr=hdr, sections=sections, footer=footer, lastcol=lastcol, ref=ref, slots=slots), None
+    gap = header_shift(ws, hdr, slots)
+    return dict(hdr=hdr, sections=sections, footer=footer, lastcol=lastcol, ref=ref, slots=slots,
+                shift=gap["shift"], c0=gap["c0"], nr=gap["nr"], hdr_del=gap["hdr_del"]), None
 
 def keep_rows(info, k):
     s = info["sections"][k]
-    return (list(range(1, info["hdr"] + 1))
+    hd = set(info["hdr_del"])
+    return ([r for r in range(1, info["hdr"] + 1) if r not in hd]
             + list(range(s["start"] + 1, s["end"] + 1))
             + info["footer"])
 
@@ -160,6 +198,16 @@ def edit_header(ws, info, k):
     ws.cell(s0["r"], s0["ordc"] or s0["textc"]).value = info["sections"][k]["cont"]
     if k >= len(slots):
         notes.append(f"header has only {len(slots)} container line(s); used the section row text")
+
+    sh, c0, nr = info["shift"], info["c0"], info["nr"]      # close the gap under CONT/SEAL NO
+    if sh:
+        for r in range(nr, hdr):
+            for col in range(c0, maxc + 1):
+                src, dst = ws.cell(r, col), ws.cell(r - sh, col)
+                dst.value = src.value
+                dst._style = copy(src._style)
+                src.value = None
+                src._style = StyleArray()
     return notes
 
 def set_port(ws, hdr, port):
@@ -209,6 +257,7 @@ def build(SRC, name, k, info, out, K=0, stamp=False):
     keepset = set(keep)
     new_row = {old: i + 1 for i, old in enumerate(keep)}
     new_total = new_row[sec["end"]]
+    new_hdr = new_row[info["hdr"]]
     delta = info["ref"] - new_total
 
     last_end = info["sections"][-1]["end"]
@@ -250,7 +299,11 @@ def build(SRC, name, k, info, out, K=0, stamp=False):
         ws.row_dimensions[new].height, ws.row_dimensions[new].hidden = dims[old]
 
     for r1, r2, c1, c2 in merges:
-        if c1 > lastcol or not all(r in keepset for r in range(r1, r2 + 1)):
+        if c1 > lastcol:
+            continue
+        if info["shift"] and c1 >= info["c0"] and r1 >= info["nr"] and r2 < info["hdr"]:
+            r1 -= info["shift"]; r2 -= info["shift"]          # merged cells move up with the block
+        if not all(r in keepset for r in range(r1, r2 + 1)):
             continue
         c2 = min(c2, lastcol)
         if (r1, c1) != (r2, c2):
@@ -299,7 +352,7 @@ def build(SRC, name, k, info, out, K=0, stamp=False):
     ws.row_breaks, ws.col_breaks = RowBreak(), ColBreak()
     try:
         ws.print_area = f"A1:{L(lastcol)}{bottom}"
-        ws.print_title_rows = f"{info['hdr']}:{info['hdr']}"
+        ws.print_title_rows = f"{new_hdr}:{new_hdr}"
     except Exception:
         pass
     ws.page_setup.paperSize = 9
@@ -310,7 +363,7 @@ def build(SRC, name, k, info, out, K=0, stamp=False):
     ws.page_margins = PageMargins(left=0.4, right=0.4, top=0.4, bottom=0.5, header=0.2, footer=0.2)
     ws.print_options.horizontalCentered = True
     ws.print_options.gridLines = False
-    if K and new_total - K - 1 > info["hdr"] + 1:
+    if K and new_total - K - 1 > new_hdr + 1:
         ws.row_breaks.append(Break(id=new_total - K - 1))
 
     for n in list(wb.defined_names):
