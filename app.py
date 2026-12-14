@@ -117,28 +117,38 @@ def header_shift(ws, hdr, slots):
     return out
 
 def analyze(ws, name):
+def is_num(v):
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        return True
+    return isinstance(v, str) and v.strip().isdigit()
+
+def analyze(ws, name):
     hdr = next((r for r in range(1, ws.max_row + 1)
                 if sval(ws, r, 1) and HDR.match(sval(ws, r, 1))), None)
     if hdr is None:
         return None, "no table header row ('No' / 'Pallet No.' in column A)"
     last = last_nonempty_row(ws)
-    sections, r = [], hdr + 1
-    while r <= last:
-        a = sval(ws, r, 1)
-        if a and ORD.match(a):
-            cands = [str(ws.cell(r, c).value).strip() for c in range(2, 8)
-                     if ws.cell(r, c).value not in (None, "")]
+
+    ends = [r for r in range(hdr + 1, last + 1)
+            if sval(ws, r, 1) and STOT.match(sval(ws, r, 1))]
+    if not ends:
+        return None, "no container sections found (no 'S.Total' row)"
+    sections, prev = [], hdr
+    for e in ends:
+        p = prev + 1
+        while p < e and not is_num(ws.cell(p, 1).value):
+            p += 1
+        start = p - 1                      # label row, or the row above the first item if there is no label row
+        cont = ""
+        if start > prev:
+            cands = [str(ws.cell(start, c).value).strip() for c in range(2, 8)
+                     if ws.cell(start, c).value not in (None, "")]
             cont = next((x for x in cands if CONT.search(x)), "")
-            end = next((e for e in range(r + 1, last + 1)
-                        if sval(ws, e, 1) and STOT.match(sval(ws, e, 1))), None)
-            if end is None:
-                return None, f"section starting row {r} has no 'S.Total' row"
-            sections.append(dict(start=r, end=end, cont=cont))
-            r = end + 1
-        else:
-            r += 1
-    if not sections:
-        return None, "no container sections (1st, 2nd...) found"
+        sections.append(dict(start=start, end=e, cont=cont))
+        prev = e
+
     gt = next((e for e in range(sections[-1]["end"] + 1, last + 1)
                if sval(ws, e, 1) and GTOT.match(sval(ws, e, 1))), None)
     ref = gt or sections[-1]["end"]
