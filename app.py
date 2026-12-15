@@ -116,7 +116,6 @@ def header_shift(ws, hdr, slots):
     out.update(shift=shift, nr=nr, hdr_del=dele)
     return out
 
-def analyze(ws, name):
 def is_num(v):
     if isinstance(v, bool):
         return False
